@@ -7,12 +7,11 @@ APP_DIR = ROOT.parent
 
 class Settings(BaseSettings):
 
-    # deepseek 配置
-    deepseek_api_key: SecretStr
-    deepseek_base_url: str = "https://api.deepseek.com"
-
-    # 模型配置
-    model_name: str = "deepseek:deepseek-flash"
+    # 硅基流动聊天模型配置
+    siliconflow_api_key: SecretStr
+    siliconflow_base_url: str
+    siliconflow_model_name: str
+    siliconflow_enable_thinking: bool = False
 
     #RAG 配置
     chroma_path: str = str(APP_DIR / "chroma_db")
@@ -28,6 +27,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=(ROOT / ".env", APP_DIR / ".env"),
         env_file_encoding="utf-8",
+        hide_input_in_errors=True,
         extra="ignore"
     )
 # print("ENV文件路径：", ROOT / ".env")

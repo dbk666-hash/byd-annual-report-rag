@@ -3,6 +3,9 @@
 /data/
 /chroma_db/
 /logs/
+/eval/byd50_current/results*.jsonl
+/eval/byd50_current/glm_*_results.jsonl
+/eval/byd50_current/financial_context*_validation.jsonl
 
 .env
 .env.*

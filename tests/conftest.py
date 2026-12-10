@@ -17,16 +17,21 @@ sys.path.insert(0, str(APP_DIR.parent))
 
 
 @pytest.fixture(scope="session")
-def offline_config():
+def offline_config(tmp_path_factory):
     # Install test settings before importing modules that read .env or create an engine.
     config = ModuleType("rag_project.core.config")
-    config.APP_DIR = APP_DIR
+    config.APP_DIR = tmp_path_factory.mktemp("rag-test-assets")
+    data_dir = config.APP_DIR / "data"
+    data_dir.mkdir()
+    for year in range(2021, 2026):
+        (data_dir / f"BYD_{year}.pdf").touch()
     config.settings = SimpleNamespace(
         mysql_database_url=SecretStr("sqlite://"),
         mysql_test_database_url=SecretStr("sqlite://"),
-        deepseek_api_key=SecretStr("test-only"),
-        deepseek_base_url="https://example.invalid",
-        model_name="deepseek:test-only",
+        siliconflow_api_key=SecretStr("test-only"),
+        siliconflow_base_url="https://example.invalid/v1",
+        siliconflow_model_name="Qwen/Qwen3.5-4B",
+        siliconflow_enable_thinking=False,
         chroma_path="unused",
         report_pdf_path=None,
     )
@@ -75,22 +80,32 @@ def repository(db_session):
 @pytest.fixture(scope="session")
 def rag_pipeline(offline_config):
     from langchain import chat_models
-    from langchain_community import document_loaders
     from langchain_core.documents import Document
     from langchain_core.language_models.fake_chat_models import FakeListChatModel
     from langchain_core.runnables import RunnableLambda
+    from rag_project.retrieval import annual_reports
 
-    texts = [
-        "比亚迪2024年年报披露营业收入和研发投入。",
-        "比亚迪2024年年报披露归母净利润。",
-        "比亚迪2024年推进第五代DM技术。",
-    ]
-    pages = [
-        Document(page_content=text, metadata={"page": i, "page_label": str(i + 1)})
-        for i, text in enumerate(texts)
-    ]
-    loader = SimpleNamespace(load=lambda: pages)
-    vector_store = SimpleNamespace(as_retriever=lambda **_: RunnableLambda(lambda _: pages[:1]))
+    report_pages = {}
+
+    def fake_pdf_loader(file_path, *, mode):
+        year = int(Path(file_path).stem.removeprefix("BYD_"))
+        texts = [
+            f"比亚迪{year}年年报披露营业收入和研发投入。",
+            f"比亚迪{year}年年报披露归母净利润。",
+            f"比亚迪{year}年推进第五代DM技术。",
+        ]
+        pages = [
+            Document(page_content=text, metadata={"page": i, "page_label": str(i + 1)})
+            for i, text in enumerate(texts)
+        ]
+        report_pages[year] = pages
+        return SimpleNamespace(load=lambda: pages)
+
+    def fake_vector_retriever(*, search_type, search_kwargs):
+        year = search_kwargs.get("filter", {}).get("year", 2024)
+        return RunnableLambda(lambda _: report_pages[year][:1])
+
+    vector_store = SimpleNamespace(as_retriever=fake_vector_retriever)
     reranker = SimpleNamespace(
         predict=lambda pairs, **_: [0.0] * len(pairs),
         tokenizer=SimpleNamespace(encode=lambda text, **_: text),
@@ -107,7 +122,7 @@ def rag_pipeline(offline_config):
             module = ModuleType(name)
             setattr(module, factory, lambda *args, value=fake, **kwargs: value)
             patch.setitem(sys.modules, name, module)
-        patch.setattr(document_loaders, "PyPDFLoader", lambda **_: loader)
+        patch.setattr(annual_reports, "PyPDFLoader", fake_pdf_loader)
         patch.setattr(chat_models, "init_chat_model", lambda **_: model)
 
         from rag_project.retrieval import pipeline

@@ -4,11 +4,17 @@ from langchain_community.retrievers import BM25Retriever
 from sentence_transformers import CrossEncoder
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
-from langchain_community.document_loaders import PyPDFLoader
 from langchain_classic.retrievers import EnsembleRetriever
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from rag_project.retrieval.annual_reports import REPORT_YEARS, load_annual_report
 from rag_project.retrieval.chunk_expansion import ExpansionConfig, PageChunkIndex
 from rag_project.retrieval.chunk_expansion import expand_adjacent_chunks as expand_page_chunks
+from rag_project.retrieval.financial_context import FinancialTableContext
+from rag_project.retrieval.year_routing import (
+    interleave_candidates,
+    requested_report_years,
+    select_ranked_documents,
+)
 
 embeddings = HuggingFaceEmbeddings(
     model_name="BAAI/bge-small-zh-v1.5",
@@ -34,22 +40,21 @@ vector_store = Chroma(
 
 #%%
 ## 文档加载
-report_source = "../../langchain1.1+/my_knowledge/BYD_2024.pdf"
 default_report = APP_DIR / "data" / "BYD_2024.pdf"
 if settings.report_pdf_path:
     report_path = APP_DIR / settings.report_pdf_path
 elif default_report.is_file():
     report_path = default_report
 else:
-    legacy_report = (APP_DIR / "services" / report_source).resolve()
+    legacy_report = APP_DIR.parent / "langchain1.1+" / "my_knowledge" / "BYD_2024.pdf"
     report_path = legacy_report if legacy_report.is_file() else default_report
-loader = PyPDFLoader(
-    file_path=str(report_path.resolve()),
-    mode="page",
-)
-documents = loader.load()
-for document in documents:
-    document.metadata["source"] = report_source
+
+report_cache_dir = APP_DIR / "data" / ".rag_cache"
+documents = load_annual_report(report_path, 2024, cache_dir=report_cache_dir)
+for year in REPORT_YEARS:
+    path = APP_DIR / "data" / f"BYD_{year}.pdf"
+    if year != 2024 and path.is_file():
+        documents.extend(load_annual_report(path, year, cache_dir=report_cache_dir))
 print("加载完成")
 # 文本切块
 splitter = RecursiveCharacterTextSplitter(
@@ -70,16 +75,12 @@ splitter = RecursiveCharacterTextSplitter(
     )
 chunks = splitter.split_documents(documents)
 
+NO_REPORT_CONTEXT = "当前检索未找到相关年报资料。"
+
 def format_docs(docs):
     if not docs:
-        return "当前检索未找到相关年报资料。"
-    return "\n\n".join(
-        f"长度：{len(doc.page_content)}\n"
-        f"来源：{doc.metadata.get('source', '未知')}\n"
-        f"页码：{doc.metadata.get('page_label', '未知')}\n"
-        f"内容：{doc.page_content}"
-        for doc in docs
-    )
+        return NO_REPORT_CONTEXT
+    return financial_tables.format_docs(docs)
 #中文分词
 def chinese_tokenize(text):
     words = jieba.lcut(text)
@@ -93,32 +94,33 @@ def chinese_tokenize(text):
 
 #重排函数
 
-def retrieve_ranked_documents(question, top_n=5):
+def _rank_documents(question, top_n, candidate_limit):
+    years = requested_report_years(question)
+    if years:
+        # Each year gets candidates before the shared reranker limit is applied.
+        docs = interleave_candidates([
+            year_retrievers[year].invoke(question)
+            for year in years
+            if year in year_retrievers
+        ])
+    else:
+        docs = ensemble_retriever.invoke(question)
 
-    # 1. 混合检索，获取原始候选
-    docs = ensemble_retriever.invoke(question)
-
+    docs = docs[:candidate_limit]
     if not docs:
         return []
 
-    # 2. 对原始Chunk进行重排
-    pairs = [
-        (question, doc.page_content)
-        for doc in docs[:20]
-    ]
-
     scores = reranker_model.predict(
-        pairs,
-        batch_size=4
+        [(question, doc.page_content) for doc in docs], batch_size=4,
     )
-
     ranked_docs = sorted(
-        zip(docs[:20], scores),
-        key=lambda x: float(x[1]),
-        reverse=True
+        zip(docs, scores), key=lambda hit: float(hit[1]), reverse=True,
     )
+    return select_ranked_documents(ranked_docs, top_n, years)
 
-    return ranked_docs[:top_n]
+
+def retrieve_ranked_documents(question, top_n=5):
+    return _rank_documents(question, top_n, candidate_limit=20)
 
 
 def rerank_documents(question, top_n=5, use_expand=True):
@@ -128,30 +130,8 @@ def rerank_documents(question, top_n=5, use_expand=True):
     return top_docs
 
 
-def rerank_with_scores(question,top_n =5):
-
-    docs = ensemble_retriever.invoke(question)
-
-    if not docs:
-        return []
-
-    pairs = [
-        (question, doc.page_content)
-        for doc in docs
-    ]
-
-    scores = reranker_model.predict(
-        pairs,
-        batch_size=4
-    )
-
-    ranked_results = sorted(
-        zip(docs, scores),
-        key=lambda x: float(x[1]),
-        reverse=True
-    )
-
-    return ranked_results[:top_n]
+def rerank_with_scores(question, top_n=5):
+    return _rank_documents(question, top_n, candidate_limit=None)
 
 #打印检索结果
 def print_results(name, docs):
@@ -175,6 +155,7 @@ EXPANSION_CONFIG = ExpansionConfig(
     debug=False,
 )
 chunk_index = PageChunkIndex(documents, chunks)
+financial_tables = FinancialTableContext(chunk_index.texts)
 
 
 def count_context_tokens(text):
@@ -213,6 +194,21 @@ ensemble_retriever = EnsembleRetriever(
     weights=[0.5,0.5]
 )
 
+year_retrievers = {}
+for year in REPORT_YEARS:
+    year_chunks = [chunk for chunk in chunks if chunk.metadata["year"] == year]
+    if not year_chunks:
+        continue
+    year_retrievers[year] = EnsembleRetriever(
+        retrievers=[
+            vector_store.as_retriever(
+                search_type="similarity", search_kwargs={"k": 20, "filter": {"year": year}},
+            ),
+            BM25Retriever.from_documents(year_chunks, k=20, preprocess_func=chinese_tokenize),
+        ],
+        weights=[0.5, 0.5],
+    )
+
 # question = "比亚迪2024年营业收入是多少？同比增长多少？"
 #
 # # 1. BM25
@@ -238,20 +234,15 @@ ensemble_retriever = EnsembleRetriever(
 
 
 
-from rag_project.core.config import settings
+from rag_project.core.chat_model import create_chat_model
 from dotenv import load_dotenv
-from langchain.chat_models import init_chat_model
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate,MessagesPlaceholder
-from langchain_core.runnables import RunnablePassthrough,RunnableLambda,RunnableParallel
+from langchain_core.runnables import RunnableBranch, RunnableLambda, RunnableParallel
 from operator import itemgetter
 load_dotenv(override=True)
 #%%
-model = init_chat_model(
-    model = settings.model_name,
-    api_key = settings.deepseek_api_key.get_secret_value(),
-    base_url = settings.deepseek_base_url,
-)
+model = create_chat_model()
 
 
 prompt = ChatPromptTemplate.from_messages([
@@ -261,7 +252,7 @@ prompt = ChatPromptTemplate.from_messages([
         你是一名专业的上市公司财务分析师，
         擅长分析企业年度报告、财务数据和经营情况。
 
-        你的任务是根据提供的比亚迪2024年年度报告内容，
+        你的任务是根据提供的比亚迪年度报告内容，
         准确回答用户提出的问题。
 
         请严格遵守以下要求：
@@ -276,7 +267,8 @@ prompt = ChatPromptTemplate.from_messages([
             断言整份年度报告没有披露该事项。
 
         3. 涉及财务数据时，必须注明对应的年份、
-           金额和计量单位。
+           金额和计量单位。区分表格数据所属年份和年报年份，
+           引用证据时标明对应的年报年份和页码。
 
         4. 注意区分营业收入、营业成本、净利润、
            归属于上市公司股东的净利润等不同指标，
@@ -284,7 +276,7 @@ prompt = ChatPromptTemplate.from_messages([
 
         5. 如果涉及同比增长或下降，
            必须明确说明比较的年份和变化幅度。
-           如果资料没有提供，不要自行编造。
+           跨年比较时核对各年指标和口径，对缺少证据的年份说明资料不足。
 
         6. 回答应当逻辑清晰、重点突出，
            尽量使用分点或表格组织内容。
@@ -301,7 +293,7 @@ prompt = ChatPromptTemplate.from_messages([
     (
         "human",
         """
-        以下是从比亚迪2024年年度报告中检索到的相关资料：
+        以下是从比亚迪年度报告中检索到的相关资料：
 
         {context}
         用户问题：
@@ -321,7 +313,10 @@ parallel = RunnableParallel(
         "chat_history": itemgetter("chat_history")
     }
 )
-rag_chain = parallel | prompt | model | parser
+rag_chain = parallel | RunnableBranch(
+    (lambda inputs: inputs["context"] == NO_REPORT_CONTEXT, lambda _: NO_REPORT_CONTEXT),
+    prompt | model | parser,
+)
 
 
 
@@ -333,7 +328,7 @@ rewrite_prompt = ChatPromptTemplate.from_messages([
 
 要求：
 1. 根据聊天历史补全代词、省略的主体和时间范围。
-2. 保留用户原本的问题意图。
+2. 保留用户原本的问题意图及明确提到的每个年份和年份范围。
 3. 不回答问题。
 4. 不编造事实。
 5. 如果问题已经完整，直接返回原问题。
