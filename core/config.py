@@ -13,6 +13,10 @@ class Settings(BaseSettings):
     siliconflow_model_name: str
     siliconflow_enable_thinking: bool = False
 
+    #DeepSeek 配置
+    deepseek_api_key: SecretStr
+    deepseek_base_url: str
+    deepseek_model_name: str
     #RAG 配置
     chroma_path: str = str(APP_DIR / "chroma_db")
     report_pdf_path: str | None = None
